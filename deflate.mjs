@@ -3,9 +3,10 @@
 // literal/length/distance costs, length-limited dynamic Huffman codes built
 // from the parse (package-merge), iterated twice. Deterministic: no clock, no
 // randomness, the same input always yields the same bytes. The output is one
-// raw deflate stream (single dynamic-Huffman block); wrapDeflate adds the
-// zlib header and Adler-32. Only used when it beats zlib level 9 on the same
-// data (the caller compares and keeps the smaller).
+// raw deflate stream of dynamic-Huffman blocks (60 rows each by default, so
+// the tables adapt per region); wrapDeflate adds the zlib header and
+// Adler-32. Only used when it beats zlib level 9 on the same data (the
+// caller compares and keeps the smaller).
 import { adler32 } from './png.mjs';
 
 // Length codes (RFC 1951): [code, extraBits, baseLength] for codes 257..285.
@@ -188,10 +189,11 @@ class BitWriter {
  * PNG filtered data repeats vertically: the same column in a nearby row is
  * `stride` bytes back, and a long hash chain is a slow way to find it. */
 class Matcher {
-  constructor(data, stride = 0) {
+  constructor(data, stride = 0, maxChain = MAX_CHAIN) {
     this.d = data;
     this.n = data.length;
     this.stride = stride;
+    this.maxChain = maxChain;
     this.head = new Int32Array(HASH_SIZE).fill(-1);
     this.prev = new Int32Array(this.n).fill(-1);
     // 32-bit view for fast match-length compares (data is a fresh Uint8Array).
@@ -234,7 +236,7 @@ class Matcher {
     let count = 0;
     if (i + MIN_MATCH > n) return 0;
     let cand = this.head[h];
-    let chain = MAX_CHAIN;
+    let chain = this.maxChain;
     let best = MIN_MATCH - 1;
     while (cand !== -1 && chain-- > 0) {
       const dist = i - cand;
@@ -292,9 +294,9 @@ class Matcher {
  * lengths (in bits). Returns { lit: Uint8Array of symbols-or-(-1), ... } as a
  * flat sequence: an array of [isMatch, symbolOrLength, dist].
  */
-function optimalParse(data, litLens, distLens, stride = 0) {
+function optimalParse(data, litLens, distLens, stride = 0, maxChain = MAX_CHAIN) {
   const n = data.length;
-  const matcher = new Matcher(data, stride);
+  const matcher = new Matcher(data, stride, maxChain);
   const cost = new Float64Array(n + 1);
   const choiceLen = new Uint16Array(n + 1); // 1 = literal, >=3 = match length
   const choiceDist = new Int32Array(n + 1);
@@ -424,8 +426,10 @@ function encodeLengths(litLens, distLens, hlit, hdist) {
   return runs;
 }
 
-/** Emit one dynamic-Huffman block holding `seq` with the given codes. */
-function emitBlock(seq, litLens, distLens, dataLen) {
+/** Emit one dynamic-Huffman block holding `seq` with the given codes into
+ * writer `w`. `final` sets BFINAL (only the last block of a stream is final).
+ * Blocks are NOT byte-aligned: only the stream's final block is padded. */
+function emitBlock(seq, litLens, distLens, final, w) {
   const { codes: litCodes } = canonicalCodes(litLens);
   const { codes: distCodes } = canonicalCodes(distLens);
   // HLIT/HDIST/HCLEN: counts of lit/dist lengths sent (minus their bases).
@@ -444,8 +448,7 @@ function emitBlock(seq, litLens, distLens, dataLen) {
   let hclen = 19;
   while (hclen > 4 && clLens[CL_ORDER[hclen - 1]] === 0) hclen--;
   // Worst case: every symbol a match at 40 bits; size the writer for it.
-  const w = new BitWriter(seq.length * 5 + 8192);
-  w.put(1, 1); // BFINAL
+  w.put(final ? 1 : 0, 1); // BFINAL
   w.put(2, 2); // BTYPE = dynamic
   w.put(hlit - 257, 5);
   w.put(hdist - 1, 5);
@@ -470,7 +473,6 @@ function emitBlock(seq, litLens, distLens, dataLen) {
     }
   }
   w.putRev(litCodes[256], litLens[256]); // end of block
-  return w.finish();
 }
 
 /** Fixed-Huffman code lengths (RFC 1951). */
@@ -487,17 +489,77 @@ function fixedDistLens() {
 }
 
 /**
+ * Split a parse `seq` into blocks at entry boundaries near multiples of
+ * `blockBytes` bytes of input. A block boundary may sit anywhere in the
+ * stream; cutting near row multiples lets each block's Huffman tables adapt
+ * to the region (flat vs rich) it covers. Matches may still reference data
+ * in earlier blocks: the window is continuous across blocks.
+ */
+function splitSeq(seq, blockBytes) {
+  const blocks = [];
+  let cur = [];
+  let pos = 0;
+  let next = blockBytes;
+  for (const e of seq) {
+    cur.push(e);
+    pos += e[0] === 0 ? 1 : e[1];
+    if (pos >= next && cur.length > 0) {
+      blocks.push(cur);
+      cur = [];
+      next += blockBytes;
+    }
+  }
+  if (cur.length > 0) blocks.push(cur);
+  return blocks;
+}
+
+/** Emit `seq` as one or more dynamic blocks (per-block Huffman tables) into
+ * a single shared bit writer: blocks are not byte-aligned, only the final
+ * block is padded. */
+function emitBlocks(seq, blockBytes) {
+  const w = new BitWriter(seq.length * 5 + 8192);
+  if (blockBytes <= 0) {
+    const { litFreq, distFreq } = frequencies(seq);
+    let litLens = codeLengths(litFreq, 15);
+    let distLens = codeLengths(distFreq, 15);
+    if (!distLens.some((l) => l > 0)) distLens[0] = 1;
+    emitBlock(seq, litLens, distLens, true, w);
+    return w.finish();
+  }
+  const parts = splitSeq(seq, blockBytes);
+  parts.forEach((part, i) => {
+    const { litFreq, distFreq } = frequencies(part);
+    let litLens = codeLengths(litFreq, 15);
+    let distLens = codeLengths(distFreq, 15);
+    if (!distLens.some((l) => l > 0)) distLens[0] = 1;
+    emitBlock(part, litLens, distLens, i === parts.length - 1, w);
+  });
+  return w.finish();
+}
+
+/**
  * The raw deflate stream of `data` by optimal parsing (two cost iterations),
  * or null when the input is empty. Deterministic. `stride` is the row length
  * of PNG filtered data (0 when unknown) for vertical match finding.
+ * `opts.maxChain` caps the hash-chain walk (default 64); `opts.secondChain`
+ * caps the chain on parses after the first (default = maxChain); a shorter
+ * second chain is much faster and loses little, since the first parse already
+ * found the good matches; `opts.blockRows` splits the stream into blocks of
+ * that many rows each (0 = one block).
  */
-export function deflateOptimal(data, stride = 0, iterations = 2) {
+export function deflateOptimal(data, stride = 0, iterations = 2, opts = {}) {
   if (data.length === 0) return null;
+  // Defaults tuned on the practice set: a 512-entry hash chain finds the far
+  // matches a 64-entry chain misses (the graduated early exit keeps it
+  // nearly as fast), and 60-row blocks let Huffman tables adapt per region.
+  const maxChain = opts.maxChain ?? 512;
+  const secondChain = opts.secondChain ?? maxChain;
+  const blockRows = opts.blockRows ?? 60;
   let litLens = fixedLitLens();
   let distLens = fixedDistLens();
   let seq = null;
   for (let iter = 0; iter < iterations; iter++) {
-    const parsed = optimalParse(data, litLens, distLens, stride);
+    const parsed = optimalParse(data, litLens, distLens, stride, iter === 0 ? maxChain : secondChain);
     seq = parsed.seq;
     const { litFreq, distFreq } = frequencies(seq);
     litLens = codeLengths(litFreq, 15);
@@ -511,16 +573,8 @@ export function deflateOptimal(data, stride = 0, iterations = 2) {
     // gives a length to every symbol with a nonzero frequency, which is exactly
     // the set the parse uses. Symbols with zero frequency get length 0.
   }
-  // Final parse's frequencies set the header's lengths (as zopfli does).
-  const { litFreq, distFreq } = frequencies(seq);
-  litLens = codeLengths(litFreq, 15);
-  distLens = codeLengths(distFreq, 15);
-  if (!distLens.some((l) => l > 0)) {
-    // No matches at all: the header still needs one distance code. A single
-    // code of length 1 is accepted by inflate (the one-code exception).
-    distLens[0] = 1;
-  }
-  return emitBlock(seq, litLens, distLens, data.length);
+  const blockBytes = blockRows > 0 && stride > 0 ? blockRows * stride : 0;
+  return emitBlocks(seq, blockBytes);
 }
 
 /** Wrap a raw deflate stream in a zlib stream (header 0x78 0xDA + Adler-32). */
